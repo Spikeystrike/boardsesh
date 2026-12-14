@@ -4,7 +4,7 @@
 import { RogueTimerCommand, rogueTimerNumpadCode, type RogueTimerCommandCode } from '@boardsesh/ble-protocol/rogue-timer';
 import { isLiveSessionTimerSnapshot, type SessionTimerSnapshot } from './snapshot';
 
-type CountdownSnapshot = Exclude<SessionTimerSnapshot, { status: 'off' }>;
+type CountdownSnapshot = Exclude<SessionTimerSnapshot, { status: 'off' }> & { targetSeconds: number };
 export type RogueCountdownCommand =
   | { kind: 'countdown'; deadlineMs: number }
   | { kind: 'countdownHold'; seconds: number };
@@ -14,7 +14,7 @@ export function hasRogueCountdown(snapshot: SessionTimerSnapshot | null): snapsh
 }
 
 function countdownState(snapshot: CountdownSnapshot): RogueCountdownCommand {
-  const target = snapshot.targetSeconds ?? 0;
+  const target = snapshot.targetSeconds;
   if (snapshot.status === 'paused') {
     return { kind: 'countdownHold', seconds: Math.max(0, target - snapshot.frozenElapsedSeconds) };
   }
@@ -45,7 +45,10 @@ export function deriveRogueCountdownCommand(
   return command;
 }
 
-// The Echo 2.0 remote guide describes DOWN, SET, MMSS, SET, START/STOP.
+// Echo 2.0 Quick Start Guide, page 2: DOWN, SET, MMSS, SET, START/STOP.
+// https://assets.roguefitness.com/image/upload/v1740757326/Rogue_Echo_Timer_2.0_Quick_Start_Guide_aeiin3.pdf
+// +10 preparation countdown must be disabled manually on original hardware;
+// it is a blind toggle and cannot safely be inferred from BLE.
 // EXIT before programming is intended to leave the prior mode/setup.
 // Actual BLE mode transitions and the warm-up toggle need hardware QA.
 export const ROGUE_COUNTDOWN_PREFIX: readonly RogueTimerCommandCode[] = [
