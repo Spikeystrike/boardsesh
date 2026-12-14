@@ -21,10 +21,9 @@
 //     and no reconnect starts while a pairing scan holds the slot.
 //
 // What the timer shows follows the session timer (#5397): RogueSessionTimerSink
-// diffs the rest timer's snapshot and restarts the stopwatch when a new rest
-// starts (a climb saved on this phone, an auto-advance, a fixed-window beat, a
-// Reset), resets it when the rest timer is switched off, and restarts it on a
-// fresh tick while the rest timer is off. See docs/product/rest-timer.md.
+// programs a countdown from the shared snapshot when a rest duration is set.
+// Without a duration, keep the legacy stopwatch behavior. Countdown remote
+// sequences are experimental until verified on the original hardware.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { RogueTimerCommand, type RogueTimerCommandCode } from '@boardsesh/ble-protocol/rogue-timer';
@@ -46,6 +45,14 @@ import {
   deriveSessionTimerTickCommand,
   type SessionTimerCommand,
 } from '../lib/session-timer/commands';
+import {
+  deriveRogueCountdownCommand,
+  hasRogueCountdown,
+  ROGUE_COUNTDOWN_PREFIX,
+  rogueCountdownSuffix,
+  rogueCountdownValue,
+  type RogueCountdownCommand,
+} from '../lib/session-timer/rogue-countdown';
 import { createLatestWinsQueue, type LatestWinsQueue } from '../lib/session-timer/command-queue';
 import { subscribeSessionTimerTicks } from '../lib/session-timer/tick-events';
 import { useQueueSessionId } from './queue-provider';
@@ -61,6 +68,7 @@ import {
 // the first press of a command from the last press of the one before. Tune
 // on-device — we can't exercise real hardware in CI.
 const KEY_SEQUENCE_GAP_MS = 180;
+type GymTimerCommand = SessionTimerCommand | RogueCountdownCommand | { kind: 'clearCountdown' };
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** The key presses for one session-timer command, sent with a gap between each. */
@@ -350,43 +358,70 @@ function RogueSessionTimerSink({ controller }: { controller: RogueTimerControlle
 
   // Created in an effect rather than a memo, so a StrictMode remount gets a live
   // queue instead of the one its first cleanup disposed.
-  const queueRef = useRef<LatestWinsQueue<SessionTimerCommand> | null>(null);
+  const queueRef = useRef<LatestWinsQueue<GymTimerCommand> | null>(null);
   useEffect(() => {
     // When the last press went out. The queue starts the next command the moment
     // the one before resolves, so a reset queued behind a restart would follow
     // its OK with no gap at all.
     let lastPressAtMs: number | null = null;
-    const queue = createLatestWinsQueue<SessionTimerCommand>(
+    let disposed = false;
+    const press = async (key: RogueTimerCommandCode) => {
+      if (lastPressAtMs !== null) {
+        const sinceLastPressMs = Math.max(0, nowMs() - lastPressAtMs);
+        if (sinceLastPressMs < KEY_SEQUENCE_GAP_MS) {
+          await wait(KEY_SEQUENCE_GAP_MS - sinceLastPressMs);
+        }
+      }
+      if (disposed) {
+        throw new Error('Gym timer command cancelled');
+      }
+      try {
+        await controller.pressButton(key);
+      } finally {
+        lastPressAtMs = nowMs();
+      }
+    };
+    const queue = createLatestWinsQueue<GymTimerCommand>(
       async (command) => {
-        for (const key of rogueKeysForCommand(command)) {
-          if (lastPressAtMs !== null) {
-            const sinceLastPressMs = Math.max(0, nowMs() - lastPressAtMs);
-            if (sinceLastPressMs < KEY_SEQUENCE_GAP_MS) {
-              await wait(KEY_SEQUENCE_GAP_MS - sinceLastPressMs);
-            }
+        if (command.kind === 'countdown' || command.kind === 'countdownHold') {
+          for (const key of ROGUE_COUNTDOWN_PREFIX) {
+            await press(key);
           }
-          try {
-            // Throws once the link has gone, and the queue swallows it: the
-            // timer is a display, not a source of truth.
-            await controller.pressButton(key);
-          } finally {
-            lastPressAtMs = nowMs();
+          // Four digits, SET and START remain: budget their gaps from the
+          // current time, not from the time the command entered the queue.
+          const seconds = rogueCountdownValue(command, nowMs(), 6 * KEY_SEQUENCE_GAP_MS);
+          for (const key of rogueCountdownSuffix(seconds, command.kind === 'countdown')) {
+            await press(key);
           }
+          return;
+        }
+        const keys = command.kind === 'clearCountdown'
+          ? [RogueTimerCommand.EXIT, RogueTimerCommand.STOPWATCH, RogueTimerCommand.RESET]
+          : rogueKeysForCommand(command);
+        for (const key of keys) {
+          await press(key);
         }
       },
-      { absorbs: restartAbsorbsRestart },
+      {
+        // Distinct deadlines and holds must not be absorbed by an in-flight
+        // command. Keep only the newest waiting update instead.
+        absorbs: (inFlight, incoming) =>
+          inFlight.kind === 'restartCountUp' && incoming.kind === 'restartCountUp' &&
+          restartAbsorbsRestart(inFlight, incoming),
+      },
     );
     queueRef.current = queue;
     return () => {
+      disposed = true;
       queue.dispose();
+      snapshotRef.current = null;
       if (queueRef.current === queue) {
         queueRef.current = null;
       }
     };
   }, [controller]);
 
-  // The last snapshot, null until the first: connecting is never a reason to
-  // restart the clock on the wall.
+  // Restore countdown state on connect; legacy stopwatch still skips connect.
   const snapshotRef = useRef<SessionTimerSnapshot | null>(null);
   // The climb the tick bus just delivered with the rest timer on, until a
   // snapshot shows the rest timer storing it, or off. Only that climb restarts
@@ -404,8 +439,22 @@ function RogueSessionTimerSink({ controller }: { controller: RogueTimerControlle
       nowMs: now,
     });
     const savedTickAt = savedTickAtRef.current;
-    for (const command of deriveSessionTimerCommands(snapshotRef.current, next, now, savedTickAt)) {
-      queueRef.current?.push(command);
+    const previous = snapshotRef.current;
+    if (hasRogueCountdown(next)) {
+      const command = deriveRogueCountdownCommand(previous, next);
+      if (command) {
+        queueRef.current?.push(command);
+      }
+    } else if (hasRogueCountdown(previous)) {
+      queueRef.current?.push(
+        next.status === 'countUp' || (next.status === 'queueEnded' && next.deadlineMs === null)
+          ? { kind: 'restartCountUp', cycleStartMs: now }
+          : { kind: 'clearCountdown' },
+      );
+    } else {
+      for (const command of deriveSessionTimerCommands(previous, next, now, savedTickAt)) {
+        queueRef.current?.push(command);
+      }
     }
     if (next.status === 'off' || next.lastTickAt === savedTickAt) {
       savedTickAtRef.current = null;
